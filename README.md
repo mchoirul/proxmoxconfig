@@ -7,6 +7,7 @@ Documentation and audit tooling for a single-node **Proxmox VE 9** (Debian 13 `t
 | File | Description |
 | --- | --- |
 | [PROXMOX_SETUP.md](./PROXMOX_SETUP.md) | Full setup guide covering server specs, architecture & network diagrams, APT (`pve-no-subscription`), `vmbr0`/`vmbr1` NAT, `dnsmasq`, Caddy (`CT 100`), security hardening, and guest provisioning. |
+| [create-vm.sh](./create-vm.sh) | Ubuntu 24.04 LTS Cloud-Init KVM provisioning script supporting both **public IP** (`vmbr0`) and **private IP** (`vmbr1` static/DHCP) modes, plus `--check-ips` availability discovery. |
 | [audit-proxmox.sh](./audit-proxmox.sh) | Read-only security and configuration audit script (kernel, SSH, Fail2Ban, IPv4/IPv6 firewall & NAT rules, `dnsmasq`, Caddy, Proxmox users/TFA, and pending updates). |
 | [health-report.sh](./health-report.sh) | Daily host health email report script (uptime, RAM/disk/storage, SSD SMART, LXC/KVM status, Caddy, failed units, Fail2Ban, and pending updates) via `msmtp` or `sendmail`. |
 
@@ -16,4 +17,25 @@ Run the read-only audit remotely against your Proxmox host:
 
 ```bash
 ssh <admin_user>@pve.example.com 'sudo bash -s' < ./audit-proxmox.sh
+```
+
+Check available public (`vmbr0`) and private (`vmbr1`) IPs, next free VMID, and storage:
+
+```bash
+ssh <admin_user>@pve.example.com 'sudo bash -s -- --check-ips' < ./create-vm.sh
+```
+
+Provision a new Ubuntu 24.04 LTS VM (public or private IP):
+
+```bash
+# Public IP (vmbr0)
+ssh <admin_user>@pve.example.com 'sudo bash -s -- \
+  --name new-vm --network public --ip <SPARE_PUBLIC_IP> \
+  --cores 2 --memory 4096 --disk 40G --user new-vm-user \
+  --ssh-key "ssh-ed25519 AAAA... new-vm-user@laptop"' < ./create-vm.sh
+
+# Private IP (vmbr1, static or dhcp)
+ssh <admin_user>@pve.example.com 'sudo bash -s -- \
+  --name app-dev --network private --ip 10.10.10.20 \
+  --cores 2 --memory 4096 --disk 40G --user dev' < ./create-vm.sh
 ```
