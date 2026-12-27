@@ -8,17 +8,22 @@ set -euo pipefail
 #   - Private IP mode (vmbr1, 10.10.10.0/24 static or DHCP)
 # Plus a read-only --check-ips discovery mode for both bridges.
 #
-# Run remotely over SSH from your workstation:
-#   ssh <admin>@<pve-host> 'sudo bash -s -- --check-ips' < ./create-vm.sh
+# Security defaults applied via Cloud-Init user-data snippet:
+#   - Root account disabled (locked password + PermitRootLogin no)
+#   - Dedicated non-root sudo user with password required for sudo (no NOPASSWD)
+#   - Interactive prompt to enable SSH key auth (user supplies public key)
 #
-#   ssh <admin>@<pve-host> 'sudo bash -s -- \
+# Usage on the Proxmox host (use ssh -t for interactive password/key prompts):
+#   scp ./create-vm.sh <admin>@<pve-host>:~/
+#   ssh -t <admin>@<pve-host> 'sudo bash ~/create-vm.sh --check-ips'
+#
+#   ssh -t <admin>@<pve-host> 'sudo bash ~/create-vm.sh \
 #     --name new-vm --network public --ip <SPARE_PUBLIC_IP> \
-#     --cores 2 --memory 4096 --disk 40G --user new-vm-user \
-#     --ssh-key "ssh-ed25519 AAAA... new-vm-user@laptop"' < ./create-vm.sh
+#     --cores 2 --memory 4096 --disk 40G --user new-vm-user'
 #
-#   ssh <admin>@<pve-host> 'sudo bash -s -- \
+#   ssh -t <admin>@<pve-host> 'sudo bash ~/create-vm.sh \
 #     --name app-dev --network private --ip 10.10.10.20 \
-#     --cores 2 --memory 4096 --disk 40G --user dev' < ./create-vm.sh
+#     --cores 2 --memory 4096 --disk 40G --user new-vm-user'
 # ==============================================================================
 
 IMAGE_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
@@ -26,6 +31,7 @@ SHA256_URL="https://cloud-images.ubuntu.com/noble/current/SHA256SUMS"
 IMAGE_DIR="/var/lib/vz/template/cache"
 IMAGE_NAME="noble-server-cloudimg-amd64.img"
 IMAGE_PATH="${IMAGE_DIR}/${IMAGE_NAME}"
+SNIPPET_DIR="/var/lib/vz/snippets"
 
 # Defaults
 MODE="create"
@@ -40,9 +46,10 @@ CORES=2
 MEMORY=4096
 DISK_SIZE="40G"
 STORAGE="local-lvm"
-CI_USER="ubuntu"
+CI_USER=""
 SSH_KEY=""
 SSH_KEY_FILE=""
+ENABLE_SSH_KEY=""
 MAC_ADDR=""
 NAMESERVER="1.1.1.1 8.8.8.8"
 START_VM=true
@@ -92,12 +99,18 @@ VM sizing & access options:
   --memory <MB>           RAM in MB (default: 4096)
   --disk <size>           Disk size, e.g. 40G (default: 40G)
   --storage <pool>        Proxmox storage pool (default: local-lvm)
-  --user <username>       Cloud-Init sudo user (default: ubuntu)
-  --ssh-key "<pubkey>"    SSH public key string to inject via Cloud-Init
+  --user <username>       New non-root sudo user (prompted interactively if omitted)
+  --ssh-key "<pubkey>"    SSH public key string (enables key-only SSH)
   --ssh-key-file <path>   Path to SSH public key file on the Proxmox host
   --no-start              Create and configure the VM without starting it
   --skip-verify           Skip SHA256 verification of the Ubuntu cloud image
   -h, --help              Show this help message
+
+Note:
+  The script always disables root login, prompts for the new sudo user's
+  password (required for sudo — no NOPASSWD), and asks whether to enable
+  SSH public key login (requiring the user's public key if enabled).
+  Run over SSH with 'ssh -t' so interactive prompts work properly.
 EOF
 }
 
@@ -120,8 +133,8 @@ while [ "$#" -gt 0 ]; do
     --disk)         DISK_SIZE="${2:-}"; shift 2 ;;
     --storage)      STORAGE="${2:-}"; shift 2 ;;
     --user)         CI_USER="${2:-}"; shift 2 ;;
-    --ssh-key)      SSH_KEY="${2:-}"; shift 2 ;;
-    --ssh-key-file) SSH_KEY_FILE="${2:-}"; shift 2 ;;
+    --ssh-key)      SSH_KEY="${2:-}"; ENABLE_SSH_KEY="yes"; shift 2 ;;
+    --ssh-key-file) SSH_KEY_FILE="${2:-}"; ENABLE_SSH_KEY="yes"; shift 2 ;;
     --no-start)     START_VM=false; shift ;;
     --skip-verify)  SKIP_VERIFY=true; shift ;;
     -h|--help)      usage; exit 0 ;;
@@ -138,7 +151,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   exit 1
 fi
 
-for bin in qm pvesm ip python3; do
+for bin in qm pvesm ip python3 openssl; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     err "Required command '$bin' not found. Run this script on the Proxmox VE host."
     exit 1
@@ -146,7 +159,7 @@ for bin in qm pvesm ip python3; do
 done
 
 # ------------------------------------------------------------------------------
-# Helper: Next free KVM VMID in 200-299
+# Helpers
 # ------------------------------------------------------------------------------
 next_free_vmid() {
   local id
@@ -157,6 +170,28 @@ next_free_vmid() {
     fi
   done
   return 1
+}
+
+is_valid_ssh_pubkey() {
+  local key="$1"
+  [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+([[:space:]].*)?$ ]]
+}
+
+ensure_snippets_enabled() {
+  local status_out
+  status_out="$(pvesm status --storage local --content snippets 2>/dev/null || true)"
+  if ! printf '%s\n' "$status_out" | grep -q '^local '; then
+    info "Enabling 'snippets' content type on Proxmox 'local' storage..."
+    local current
+    current="$(awk '/^dir: local$/{f=1;next} /^[^ \t]/{f=0} f && /content/{print $2; exit}' /etc/pve/storage.cfg)"
+    if [ -n "$current" ]; then
+      pvesm set local --content "${current},snippets"
+    else
+      pvesm set local --content "iso,vztmpl,backup,snippets"
+    fi
+    ok "Enabled 'snippets' on 'local' storage"
+  fi
+  mkdir -p "$SNIPPET_DIR"
 }
 
 # ------------------------------------------------------------------------------
@@ -298,6 +333,12 @@ if [ "$NETWORK" != "public" ] && [ "$NETWORK" != "private" ]; then
   exit 1
 fi
 
+if [ ! -t 0 ]; then
+  err "Interactive terminal required for sudo user password & SSH key setup."
+  err "Copy create-vm.sh to the Proxmox host and run with 'ssh -t <admin>@<pve-host> \"sudo bash ~/create-vm.sh ...\"'."
+  exit 1
+fi
+
 # Determine bridge & IP defaults per network mode
 if [ "$NETWORK" = "public" ]; then
   BRIDGE="${BRIDGE:-vmbr0}"
@@ -380,34 +421,87 @@ if ! pvesm status --storage "$STORAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
-# Prepare SSH public key temp file for Cloud-Init
-TMP_KEYFILE="$(mktemp)"
-trap 'rm -f "$TMP_KEYFILE"' EXIT
+# ------------------------------------------------------------------------------
+# Interactive User, Password & SSH Key Setup
+# ------------------------------------------------------------------------------
+echo "============================================================"
+echo "  VM User & Security Setup (root login disabled)"
+echo "============================================================"
 
-if [ -n "$SSH_KEY" ]; then
-  printf '%s\n' "$SSH_KEY" > "$TMP_KEYFILE"
-elif [ -n "$SSH_KEY_FILE" ]; then
-  if [ ! -s "$SSH_KEY_FILE" ]; then
-    err "SSH key file not found or empty: ${SSH_KEY_FILE}"
-    exit 1
+# 1. Sudo username
+while true; do
+  if [ -z "$CI_USER" ]; then
+    read -r -p "New non-root sudo username [new-vm-user]: " CI_USER
+    CI_USER="${CI_USER:-new-vm-user}"
   fi
-  cp "$SSH_KEY_FILE" "$TMP_KEYFILE"
-else
-  FALLBACK_USER="${SUDO_USER:-root}"
-  FALLBACK_HOME="$(getent passwd "$FALLBACK_USER" | cut -d: -f6)"
-  FALLBACK_KEYS="${FALLBACK_HOME}/.ssh/authorized_keys"
-  if [ -s "$FALLBACK_KEYS" ]; then
-    cp "$FALLBACK_KEYS" "$TMP_KEYFILE"
-    warn "No --ssh-key provided; using ${FALLBACK_KEYS} (you can add your friend's key later)."
+  if [ "$CI_USER" = "root" ]; then
+    warn "Root account is disabled by design. Choose a non-root username."
+    CI_USER=""
+  elif [[ ! "$CI_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    warn "Invalid Linux username '${CI_USER}'. Use lowercase letters, digits, '-' or '_'."
+    CI_USER=""
   else
-    err "No --ssh-key provided and no fallback keys found at ${FALLBACK_KEYS}."
-    exit 1
+    break
   fi
+done
+
+# 2. Sudo user password (hashed with SHA-512; never stored in plaintext)
+while true; do
+  read -r -s -p "Set password for '${CI_USER}' (used for sudo): " USER_PASS
+  echo ""
+  if [ -z "$USER_PASS" ]; then
+    warn "Password cannot be empty."
+    continue
+  fi
+  read -r -s -p "Confirm password for '${CI_USER}': " USER_PASS_CONFIRM
+  echo ""
+  if [ "$USER_PASS" != "$USER_PASS_CONFIRM" ]; then
+    warn "Passwords do not match. Try again."
+    continue
+  fi
+  break
+done
+
+PASS_HASH="$(printf '%s\n' "$USER_PASS" | openssl passwd -6 -stdin)"
+unset USER_PASS USER_PASS_CONFIRM
+
+# 3. SSH public key authentication prompt
+if [ -z "$ENABLE_SSH_KEY" ]; then
+  read -r -p "Enable SSH public key authentication (disables SSH password login)? [Y/n]: " SSH_KEY_REPLY
+  SSH_KEY_REPLY="${SSH_KEY_REPLY:-y}"
+  if [[ "$SSH_KEY_REPLY" =~ ^[Yy]$ ]]; then
+    ENABLE_SSH_KEY="yes"
+  else
+    ENABLE_SSH_KEY="no"
+  fi
+fi
+
+if [ "$ENABLE_SSH_KEY" = "yes" ]; then
+  if [ -n "$SSH_KEY_FILE" ]; then
+    if [ ! -s "$SSH_KEY_FILE" ]; then
+      err "SSH key file not found or empty: ${SSH_KEY_FILE}"
+      exit 1
+    fi
+    SSH_KEY="$(grep -v '^[[:space:]]*$' "$SSH_KEY_FILE" | head -n1)"
+  fi
+
+  while [ -z "$SSH_KEY" ] || ! is_valid_ssh_pubkey "$SSH_KEY"; do
+    if [ -n "$SSH_KEY" ]; then
+      warn "Invalid SSH public key format (must start with ssh-ed25519, ssh-rsa, ecdsa-sha2-*, or sk-*)."
+    fi
+    read -r -p "Paste SSH public key for '${CI_USER}' (required): " SSH_KEY
+  done
+  SSH_AUTH_MODE="key-only (PasswordAuthentication=no)"
+else
+  SSH_KEY=""
+  SSH_AUTH_MODE="password (PasswordAuthentication=yes, PermitRootLogin=no)"
+  warn "SSH key auth disabled — SSH password login will be enabled for '${CI_USER}'."
 fi
 
 # ------------------------------------------------------------------------------
 # Print Plan Summary
 # ------------------------------------------------------------------------------
+echo ""
 echo "============================================================"
 echo "  Creating Ubuntu 24.04 LTS Cloud-Init VM"
 echo "============================================================"
@@ -417,9 +511,70 @@ echo "Network    : ${NETWORK} (bridge=${BRIDGE})"
 echo "IP Config  : ${IPCONFIG}"
 echo "DNS        : ${NAMESERVER}"
 echo "Resources  : ${CORES} vCPU | ${MEMORY} MB RAM | ${DISK_SIZE} disk (${STORAGE})"
-echo "CI User    : ${CI_USER}"
+echo "Root Login : DISABLED (locked + PermitRootLogin=no)"
+echo "Sudo User  : ${CI_USER} (password required for sudo)"
+echo "SSH Auth   : ${SSH_AUTH_MODE}"
 [ -n "$MAC_ADDR" ] && echo "MAC Addr   : ${MAC_ADDR}"
 echo "============================================================"
+
+# ------------------------------------------------------------------------------
+# Generate Cloud-Init User-Data Snippet (disables root, sets hashed password,
+# requires password for sudo, configures SSH key / password auth)
+# ------------------------------------------------------------------------------
+ensure_snippets_enabled
+SNIPPET_NAME="vm-${VMID}-user.yaml"
+SNIPPET_PATH="${SNIPPET_DIR}/${SNIPPET_NAME}"
+
+python3 - "$SNIPPET_PATH" "$VM_NAME" "$CI_USER" "$PASS_HASH" "$ENABLE_SSH_KEY" "$SSH_KEY" <<'PY'
+import json, os, sys
+
+snippet_path, vm_name, ci_user, pass_hash, enable_ssh_key, ssh_key = sys.argv[1:7]
+use_key = (enable_ssh_key == "yes")
+
+pw_auth_bool = "false" if use_key else "true"
+pw_auth_sshd = "no" if use_key else "yes"
+pk_auth_sshd = "yes" if use_key else "no"
+
+lines = [
+    "#cloud-config",
+    f"hostname: {json.dumps(vm_name)}",
+    f"fqdn: {json.dumps(vm_name)}",
+    "manage_etc_hosts: true",
+    "disable_root: true",
+    f"ssh_pwauth: {pw_auth_bool}",
+    "package_upgrade: true",
+    "users:",
+    f"  - name: {json.dumps(ci_user)}",
+    "    groups: [sudo]",
+    "    shell: /bin/bash",
+    "    lock_passwd: false",
+    f"    passwd: {json.dumps(pass_hash)}",
+    "    sudo: ALL=(ALL:ALL) ALL",
+]
+
+if use_key and ssh_key:
+    lines.append("    ssh_authorized_keys:")
+    lines.append(f"      - {json.dumps(ssh_key)}")
+
+lines += [
+    "write_files:",
+    "  - path: /etc/ssh/sshd_config.d/10-vm-hardening.conf",
+    "    permissions: '0644'",
+    "    content: |",
+    "      PermitRootLogin no",
+    f"      PasswordAuthentication {pw_auth_sshd}",
+    f"      KbdInteractiveAuthentication {pw_auth_sshd}",
+    f"      PubkeyAuthentication {pk_auth_sshd}",
+    "runcmd:",
+    "  - passwd -l root",
+    "  - systemctl reload ssh || systemctl restart ssh || true",
+]
+
+with open(snippet_path, "w") as f:
+    f.write("\n".join(lines) + "\n")
+os.chmod(snippet_path, 0o600)
+PY
+ok "Generated Cloud-Init user-data snippet: ${SNIPPET_PATH}"
 
 # ------------------------------------------------------------------------------
 # Download & Verify Ubuntu 24.04 LTS Cloud Image (cached)
@@ -493,11 +648,9 @@ qm disk resize "$VMID" scsi0 "$DISK_SIZE"
 info "Configuring Cloud-Init drive..."
 qm set "$VMID" \
   --ide2 "${STORAGE}:cloudinit" \
-  --ciuser "$CI_USER" \
-  --sshkeys "$TMP_KEYFILE" \
+  --cicustom "user=local:snippets/${SNIPPET_NAME}" \
   --ipconfig0 "$IPCONFIG" \
-  --nameserver "$NAMESERVER" \
-  --ciupgrade 1
+  --nameserver "$NAMESERVER"
 
 if [ "$START_VM" = true ]; then
   info "Starting VM ${VMID}..."

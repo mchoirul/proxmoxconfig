@@ -22,20 +22,20 @@ ssh <admin_user>@pve.example.com 'sudo bash -s' < ./audit-proxmox.sh
 Check available public (`vmbr0`) and private (`vmbr1`) IPs, next free VMID, and storage:
 
 ```bash
-ssh <admin_user>@pve.example.com 'sudo bash -s -- --check-ips' < ./create-vm.sh
+scp ./create-vm.sh <admin_user>@pve.example.com:~/
+ssh -t <admin_user>@pve.example.com 'sudo bash ~/create-vm.sh --check-ips'
 ```
 
-Provision a new Ubuntu 24.04 LTS VM (public or private IP):
+Provision a new Ubuntu 24.04 LTS VM (public or private IP) — disables `root`, prompts for the new sudo user's password, and asks whether to enable SSH public key login:
 
 ```bash
 # Public IP (vmbr0)
-ssh <admin_user>@pve.example.com 'sudo bash -s -- \
+ssh -t <admin_user>@pve.example.com 'sudo bash ~/create-vm.sh \
   --name new-vm --network public --ip <SPARE_PUBLIC_IP> \
-  --cores 2 --memory 4096 --disk 40G --user new-vm-user \
-  --ssh-key "ssh-ed25519 AAAA... new-vm-user@laptop"' < ./create-vm.sh
+  --cores 2 --memory 4096 --disk 40G --user new-vm-user'
 
 # Private IP (vmbr1, static or dhcp)
-ssh <admin_user>@pve.example.com 'sudo bash -s -- \
+ssh -t <admin_user>@pve.example.com 'sudo bash ~/create-vm.sh \
   --name app-dev --network private --ip 10.10.10.20 \
-  --cores 2 --memory 4096 --disk 40G --user dev' < ./create-vm.sh
+  --cores 2 --memory 4096 --disk 40G --user new-vm-user'
 ```
